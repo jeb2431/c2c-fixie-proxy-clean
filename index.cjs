@@ -1,5 +1,5 @@
 // index.cjs  (FULL REPLACEMENT)
-// Render proxy for ConsumerDirect/SmartCredit + Dispute Desk calls via Fixie static IP
+// Render proxy for ConsumerDirect/SmartCredit + PWS + Dispute Desk calls via Fixie static IP
 //
 // Purpose:
 // - Keep Base44 outbound calls going through Render
@@ -9,6 +9,8 @@
 // Main routes:
 // - /cd/*            -> ConsumerDirect PAPI
 // - /smartcredit/*   -> SmartCredit session/API route used by old working debugger Step 5
+// - /pws/*           -> ConsumerDirect/PWS report-ordering routes used before first 3B pull
+// - /oauth/*         -> fallback auth/token route for older Base44 PWS login code
 // - /disputedesk/*   -> Dispute Desk
 //
 // Required Render env vars:
@@ -21,6 +23,9 @@
 // Optional Render env vars:
 // - SMARTCREDIT_BASE_URL
 // - CD_SMARTCREDIT_BASE_URL
+// - PWS_BASE_URL
+// - CD_PWS_BASE_URL
+// - CONSUMERDIRECT_PWS_BASE_URL
 
 const express = require("express");
 const cors = require("cors");
@@ -43,6 +48,17 @@ const SMARTCREDIT_BASE_URL = (
   process.env.SMARTCREDIT_BASE_URL ||
   process.env.CD_SMARTCREDIT_BASE_URL ||
   "https://api.smartcredit.com"
+).replace(/\/+$/, "");
+
+// ConsumerDirect/PWS base used to order a fresh 3B report when /current is missing.
+// Defaulting to CD_BASE_URL keeps old /pws/login and /pws/customer/credit/3bs calls routed
+// instead of returning local Render NOT_FOUND. If ConsumerDirect uses a different PWS host,
+// set PWS_BASE_URL/CD_PWS_BASE_URL in Render without changing code.
+const PWS_BASE_URL = (
+  process.env.PWS_BASE_URL ||
+  process.env.CD_PWS_BASE_URL ||
+  process.env.CONSUMERDIRECT_PWS_BASE_URL ||
+  CD_BASE_URL
 ).replace(/\/+$/, "");
 
 // Dispute Desk base
@@ -185,7 +201,7 @@ async function forwardRequest(req, res, { baseUrl, prefix, requireAuthorization 
   try {
     if (!requireSharedSecret(req, res)) return;
 
-    const forwardPath = req.originalUrl.replace(new RegExp(`^\\/${prefix}`), "");
+    const forwardPath = req.originalUrl.replace(new RegExp(`^\\/${prefix}`), "") || "/";
     const targetUrl = `${baseUrl}${forwardPath}`;
 
     if (requireAuthorization) {
@@ -300,7 +316,6 @@ app.get("/cd/ip", async (_req, res) => {
 });
 
 // Generic ConsumerDirect PAPI route.
-// This keeps Step 3 / Step 4 behavior intact.
 // PAPI calls normally require Authorization: Bearer <PAPI token>.
 app.all("/cd/*", async (req, res) => {
   return forwardRequest(req, res, {
@@ -311,10 +326,6 @@ app.all("/cd/*", async (req, res) => {
 });
 
 // ---------- SmartCredit Session/API Routes ----------
-// This restores the old working debugger Step 5 route:
-// GET /smartcredit/v1/login?code={otc}
-// Header from Base44:
-// x-cd-proxy-secret: CD_PROXY_INTERNAL_SHARED_SECRET
 app.get("/smartcredit/health", (_req, res) => {
   res.status(200).json({
     ok: true,
@@ -341,13 +352,60 @@ app.get("/smartcredit/ip", async (_req, res) => {
   }
 });
 
-// Important:
-// Do NOT require Authorization here.
-// Old Step 5 only sent OTC code + internal proxy secret.
+// Do NOT require Authorization here. Old Step 5 only sent OTC code + internal proxy secret.
 app.all("/smartcredit/*", async (req, res) => {
   return forwardRequest(req, res, {
     baseUrl: SMARTCREDIT_BASE_URL,
     prefix: "smartcredit",
+    requireAuthorization: false,
+  });
+});
+
+// ---------- PWS Report Ordering Routes ----------
+// These routes are needed when a SmartCredit member exists but has no current 3B report yet.
+// Base44 calls /pws/login to obtain a PWS token, then /pws/customer/credit/3bs to order a fresh report.
+app.get("/pws/health", (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    service: "c2c-fixie-proxy-clean",
+    route: "pws",
+    pwsBaseUrl: PWS_BASE_URL,
+    cdBaseUrl: CD_BASE_URL,
+    hasSharedSecret: !!SHARED_SECRET,
+    hasFixieUrl: !!FIXIE_URL,
+    hasHttpsProxyEnv: !!process.env.HTTPS_PROXY,
+    hasHttpProxyEnv: !!process.env.HTTP_PROXY,
+  });
+});
+
+app.get("/pws/ip", async (_req, res) => {
+  try {
+    const result = await testOutbound("https://api.ipify.org?format=json");
+    res.status(200).json({ ok: true, ...result });
+  } catch (e) {
+    res.status(500).json({
+      ok: false,
+      error: "OUTBOUND_FETCH_FAILED",
+      ...safeError(e),
+    });
+  }
+});
+
+// Generic PWS route. Do not require Authorization at proxy level because /pws/login has no bearer yet.
+// If Base44 sends Authorization for /pws/customer/credit/3bs, it is forwarded upstream.
+app.all("/pws/*", async (req, res) => {
+  return forwardRequest(req, res, {
+    baseUrl: PWS_BASE_URL,
+    prefix: "pws",
+    requireAuthorization: false,
+  });
+});
+
+// Older Base44 PWS login code may fall back to /oauth/token. Forward it to the same PWS base.
+app.all("/oauth/*", async (req, res) => {
+  return forwardRequest(req, res, {
+    baseUrl: PWS_BASE_URL,
+    prefix: "oauth",
     requireAuthorization: false,
   });
 });
@@ -381,8 +439,6 @@ app.get("/disputedesk/ip", async (_req, res) => {
 });
 
 // ---------- Explicit Dispute Desk Routes ----------
-
-// Create Dispute Desk client
 app.post("/disputedesk/clients/create", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "POST",
@@ -391,7 +447,6 @@ app.post("/disputedesk/clients/create", async (req, res) => {
   });
 });
 
-// Link Dispute Desk client to provider
 app.post("/disputedesk/clients/link", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "POST",
@@ -400,7 +455,6 @@ app.post("/disputedesk/clients/link", async (req, res) => {
   });
 });
 
-// Update provider password/details
 app.put("/disputedesk/clients/link", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -409,7 +463,6 @@ app.put("/disputedesk/clients/link", async (req, res) => {
   });
 });
 
-// Get short-lived CToken for DD portal login
 app.get("/disputedesk/clients/:token/LoginToken", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "GET",
@@ -417,7 +470,6 @@ app.get("/disputedesk/clients/:token/LoginToken", async (req, res) => {
   });
 });
 
-// Grant client portal access
 app.put("/disputedesk/clients/GrantPortalAccess/:token", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -426,7 +478,6 @@ app.put("/disputedesk/clients/GrantPortalAccess/:token", async (req, res) => {
   });
 });
 
-// Remove portal access
 app.delete("/disputedesk/clients/:token/PortalAccess", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "DELETE",
@@ -434,7 +485,6 @@ app.delete("/disputedesk/clients/:token/PortalAccess", async (req, res) => {
   });
 });
 
-// Get provider status
 app.get("/disputedesk/clients/:token/Provider/Status", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "GET",
@@ -442,7 +492,6 @@ app.get("/disputedesk/clients/:token/Provider/Status", async (req, res) => {
   });
 });
 
-// Update provider status
 app.put("/disputedesk/clients/:token/Provider/Status", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -451,7 +500,6 @@ app.put("/disputedesk/clients/:token/Provider/Status", async (req, res) => {
   });
 });
 
-// Get account overview
 app.get("/disputedesk/clients/AccountOverview/:token", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "GET",
@@ -459,7 +507,6 @@ app.get("/disputedesk/clients/AccountOverview/:token", async (req, res) => {
   });
 });
 
-// Retrieve / schedule credit report pull
 app.post("/disputedesk/clients/:token/CreditReports/retrievereport", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "POST",
@@ -468,7 +515,6 @@ app.post("/disputedesk/clients/:token/CreditReports/retrievereport", async (req,
   });
 });
 
-// Update dispute mode
 app.post("/disputedesk/clients/:token/Dispute/Mode", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "POST",
@@ -477,7 +523,6 @@ app.post("/disputedesk/clients/:token/Dispute/Mode", async (req, res) => {
   });
 });
 
-// Update client
 app.put("/disputedesk/clients/:token", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -486,7 +531,6 @@ app.put("/disputedesk/clients/:token", async (req, res) => {
   });
 });
 
-// Close client
 app.put("/disputedesk/clients/close/:token", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -495,7 +539,6 @@ app.put("/disputedesk/clients/close/:token", async (req, res) => {
   });
 });
 
-// Open client
 app.put("/disputedesk/clients/open/:token", async (req, res) => {
   return forwardDisputeDesk(req, res, {
     method: "PUT",
@@ -530,6 +573,7 @@ app.listen(PORT, () => {
     port: PORT,
     cdBaseUrl: CD_BASE_URL,
     smartCreditBaseUrl: SMARTCREDIT_BASE_URL,
+    pwsBaseUrl: PWS_BASE_URL,
     disputeDeskBaseUrl: DISPUTE_DESK_BASE_URL,
     hasDisputeDeskApiKey: !!DISPUTE_DESK_API_KEY,
     hasSharedSecret: !!SHARED_SECRET,
