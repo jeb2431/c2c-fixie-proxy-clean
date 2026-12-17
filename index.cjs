@@ -7,6 +7,8 @@ const axios = require("axios");
 const { HttpProxyAgent } = require("http-proxy-agent");
 const { HttpsProxyAgent } = require("https-proxy-agent");
 
+const { mountArraySandboxPreflight } = require("./array-sandbox-preflight.cjs");
+
 const app = express();
 const PORT = process.env.PORT || 10000;
 
@@ -211,6 +213,12 @@ app.all("/disputedesk/*", (req, res) => forwardRequest(req, res, {
   stripPrefix: "disputedesk",
   addHeaders: DISPUTE_DESK_API_KEY ? { "x-api-key": DISPUTE_DESK_API_KEY, accept: "application/json" } : { accept: "application/json" },
 }));
+
+mountArraySandboxPreflight(app, {
+  axios, fixieUrl: FIXIE_URL,
+  secret: (process.env.ARRAY_PROXY_SHARED_SECRET || "").trim(),
+  buildAgents,
+});
 
 app.use((req, res) => res.status(404).json({ ok: false, error: "NOT_FOUND", method: req.method, path: req.originalUrl }));
 
