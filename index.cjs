@@ -212,6 +212,58 @@ app.all("/disputedesk/*", (req, res) => forwardRequest(req, res, {
   addHeaders: DISPUTE_DESK_API_KEY ? { "x-api-key": DISPUTE_DESK_API_KEY, accept: "application/json" } : { accept: "application/json" },
 }));
 
+// Dedicated, fail-closed Array sandbox transport. Never route production hosts.
+const ARRAY_SANDBOX_SECRET=(process.env.ARRAY_SANDBOX_PROXY_SHARED_SECRET || "").trim();
+const arraySandboxMethods = new Map([
+  ["/api/user/v2", { GET:["userId"] }],
+  ["/api/monitoring/v2", { GET:["userId"] }],
+  ["/api/authenticate/v2/usertoken", { POST:[] }],
+  ["/api/report/v2", { GET:["reportKey","displayToken"],POST:[],PUT:[] }],
+  ["/api/report/v2/pdf", { GET:["reportKey","displayToken"] }],
+]);
+app.get("/array-sandbox/health", (_req,res)=>{
+  const ready=!!FIXIE_URL&&/^[a-f0-9]{64}$/i.test(ARRAY_SANDBOX_SECRET);
+  res.set("Cache-Control","no-store").status(ready?200:503).json({ok:ready,environment:"sandbox"});
+});
+app.all("/array-sandbox/*", async(req,res)=>{
+  res.set("Cache-Control","no-store");
+  if(!FIXIE_URL||!/^[a-f0-9]{64}$/i.test(ARRAY_SANDBOX_SECRET))
+    return res.status(503).json({error:"sandbox_proxy_unavailable"});
+  const supplied=String(req.headers["x-array-proxy-secret"]||"");
+  if(!/^[a-f0-9]{64}$/i.test(supplied)||
+     !require("node:crypto").timingSafeEqual(Buffer.from(supplied),Buffer.from(ARRAY_SANDBOX_SECRET)))
+    return res.status(401).json({error:"unauthorized"});
+  try {
+    const uri=new URL(req.originalUrl,"https://sandbox.array.io");
+    const path=uri.pathname.slice("/array-sandbox".length);
+    const permitted=arraySandboxMethods.get(path)?.[req.method];
+    const entries=[...uri.searchParams.entries()];
+    if(uri.origin!=="https://sandbox.array.io"||uri.pathname!=="/array-sandbox"+path||
+       !permitted||entries.some(([k,v])=>!permitted.includes(k)||!v||v.length>2048)||
+       new Set(entries.map(([k])=>k)).size!==entries.length)
+      return res.status(404).json({error:"sandbox_route_unavailable"});
+    const server=String(req.headers["x-array-server-token"]||"").trim();
+    const user=String(req.headers["x-array-user-token"]||"").trim();
+    if((!server&&!user)||(server&&user))return res.status(401).json({error:"sandbox_token_required"});
+    const target=new URL(path,"https://sandbox.array.io");
+    target.search=uri.search;
+    const headers={accept:path.endsWith("/pdf")?"application/pdf":"application/json",
+      "content-type":"application/json",...(user?{"x-array-user-token":user}:{"x-array-server-token":server})};
+    const {httpsAgent}=buildAgents();
+    const out=await axios.request({url:target.href,method:req.method,headers,httpsAgent,proxy:false,
+      data:req.method==="GET"?undefined:req.body,timeout:22000,maxRedirects:0,responseType:"arraybuffer",
+      maxContentLength:12*1024*1024,maxBodyLength:64*1024,validateStatus:()=>true});
+    if(out.status>=300&&out.status<400)return res.status(502).json({error:"sandbox_redirect_refused"});
+    for (const [key,value] of Object.entries(out.headers||{})) {
+      if (key==="content-type"||/^x-array-(tui|exp|efx)-(error|report-status)$/.test(key))
+        res.set(key,value);
+    }
+    return res.status(out.status).send(out.status===204?undefined:Buffer.from(out.data));
+  } catch {
+    return res.status(502).json({error:"sandbox_proxy_transport_failed"});
+  }
+});
+
 app.use((req, res) => res.status(404).json({ ok: false, error: "NOT_FOUND", method: req.method, path: req.originalUrl }));
 
 app.listen(PORT, () => {
